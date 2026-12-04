@@ -70,6 +70,8 @@ On my Windows laptop, pixi run --locked checkpoint2 fails when R loads library(t
 
 ## Checkpoint 3: evaluating the final model
 
+Checkpoint 3: the report checkpoint3.html in output folder
+
 applies the saved LASSO from Checkpoint 2 to set-b and set-c
 Covers: discrimination (AUROC with bootstrap CIs, compared with SAPS-I and SOFA, and a precision-recall curve), calibration, clinical usefulness (decision curve analysis and a proposed risk threshold), subgroups, interpretation, the most confident mistakes, and written conclusions.
 1.)  Run Checkpoint 2 first. Because this checkpoint uses items that were created in Checkpoint 2
