@@ -68,4 +68,10 @@ Only output/checkpoint2.html is committed. Other files are regenerated on every 
 On my Windows laptop, pixi run --locked checkpoint2 fails when R loads library(tidymodels) with a "Mingw-w64 runtime failure: 32 bit pseudo relocation ... out of range" error. I reported this to Dr. Rozen and sent the repo so it can be reproduced. I did not change pixi.toml or pixi.lock. The committed output/checkpoint2.html was rendered in RStudio instead.
 
 
+## Checkpoint 3: evaluating the final model
 
+applies the saved LASSO from Checkpoint 2 to set-b and set-c
+Covers: discrimination (AUROC with bootstrap CIs, compared with SAPS-I and SOFA, and a precision-recall curve), calibration, clinical usefulness (decision curve analysis and a proposed risk threshold), subgroups, interpretation, the most confident mistakes, and written conclusions.
+1.)  Run Checkpoint 2 first. Because this checkpoint uses items that were created in Checkpoint 2
+2.) Put the data in `data/`
+pixi run quarto render checkpoint3.qmd`. The full render takes a few minutes because of the bootstrap.
