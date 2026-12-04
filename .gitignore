@@ -7,3 +7,7 @@ output/*
 
 /.quarto/
 **/*.quarto_ipynb
+*.zip
+*.tar.gz
+desktop.ini
+!output/checkpoint3.html

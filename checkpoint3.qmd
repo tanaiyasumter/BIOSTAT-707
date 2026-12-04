@@ -1,0 +1,671 @@
+---
+title: "Checkpoint 3: Evaluating the Final Model"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## AI-use statement
+
+Claude (Anthropic) and Copilot were used to assist me with pixi (pixi.toml, pixi.lock etc.), pushing to github, and generating code. It was also used to establish quick ways to go about coding (i.e instead of multiple chunks for set-b and set-c a it helped me wrap the steps in one function so all sets can go through the same/identical code). It drafted code and helped me better articulate interpretations. It was also used to refine my wording in parts of the report. It assisted me with making sure i did all parts of the checklist and fully understand the checklist. It also assissted me in judgement for 3.7. It helped me make tables and figures. Claude helped me troubleshoot coding issues and diagnose render failures. I finalized all modeling decisions and variables used. I wrote interpretations.
+
+Positives: debugs faster, can directly answer simple questions and debugging questions, gave me quick ways to do things in code
+
+Negatives: gives me extra things that i don't need, doesn't directly answer my question/extra 
+
+## Set up
+
+```{r}
+#| include: false
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(tidymodels)
+})
+
+set.seed(707)
+root <- here::here()
+data_dir <- file.path(root, "data")
+out_dir <- file.path(root, "output")
+
+```
+
+## Acronymns 
+
+***ICU:*** Intensive care unit
+***SAPS-I:*** Simplified Acute Physiology Score I
+***SOFA:*** Sequential Organ Failure Assessment
+***CV:*** Cross-validation
+***BUN:*** Blood urea nitrogen
+***MAP:*** Mean arterial pressure
+***pH:*** Measure of blood acidity (potential of hydrogen)
+***AUROC:*** Area under the receiver operating characteristic curve
+***LASSO:*** Least Absolute Shrinkage and Selection Operator
+***GCS:*** Glasgow Coma Scale
+***GAM:*** Generalized additive model
+***PPV:*** Positive Predictive Value
+***DCA:*** Decision Curve Analysis
+***CSRU:*** Cardiac surgery recovery unit
+***MICU:*** Medical intensive care unit
+***SICU:*** Surgical intensive care unit
+***WBC:*** White blood cell count
+
+
+## Overview
+
+This report evaluates the final model from Checkpoint 2, which is a LASSO logistic regression built on the first 48 hours of ICU data. This was done on on two sets it has never seen: PhysioNet Challenge 2012 set-b (4000 stays, 568 deaths) and set-c (4000 stays, 585 deaths). The outcome is in-hospital death. The final model was loaded in as it was saved without being retrained. It is compared with two clinical benchmarks SAPS-I and SOFA. This report covers discrimination, calibration, clinical usefulness (decision curve analysis and a proposed risk threshold), performance in subgroups, predictors that drive the model, the most confident mistakes, and written conclusion(s).
+
+## 3.1 Applying the model to set-b and set-c
+
+
+Both set-b and set-c were processed into modeling tables using the same code as set-a and yield the same 30 predictors in the same order. Imputation values, dummy coding and scaling came from Checkpoint 2 work that were fitted on set-a and applied unchanged to set-b and set-c. The final LASSO model from Checkpoint 2 was loaded and not refit. 
+
+Just to check the code rebuilds set-a and gets 4000 stays and 554 deaths, identical to Checkpoint 2.
+
+```{r}
+#| include: false
+
+# same as checkpoint 2 (cleaning and predictors), function so code can be ran on any set
+
+build_model_tab <- function(set) {
+  files <- list.files(file.path(data_dir, paste0("set-", set)), full.names = TRUE, pattern = "\\.txt$")
+  raw <- rbindlist(lapply(files, function(f) {
+    d <- fread(f)
+    d[, RecordID := as.integer(tools::file_path_sans_ext(basename(f)))]
+    d
+  }))
+  
+  outc <- fread(file.path(data_dir, paste0("Outcomes-", set, ".txt")))
+  stopifnot(nrow(outc) == length(files))
+  for (col in c("SAPS-I", "SOFA", "Length_of_stay"))
+    set(outc, which(outc[[col]] == -1), col, NA)
+ 
+  static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+  static <- dcast(raw[Time == "00:00" & Parameter %in% static_vars],
+                  RecordID ~ Parameter, value.var = "Value", fun.aggregate = function(x) x[1L])
+  for (col in static_vars) set(static, which(static[[col]] == -1), col, NA)
+  static[, Height := NULL]
+ 
+  ts <- raw[!Parameter %in% c(static_vars, "RecordID")]
+  ts[Value == -1, Value := NA]
+  ts[Parameter == "pH"   & (Value < 6.5 | Value > 8.0), Value := NA]
+  ts[Parameter == "Temp" & (Value < 25  | Value > 43),  Value := NA]
+ 
+  sl <- ts[!is.na(Value), .(count = .N, first = first(Value), last = last(Value),
+                            min = min(Value), max = max(Value), mean = mean(Value)),
+           by = .(RecordID, Parameter)]
+  sm <- melt(sl, id.vars = c("RecordID", "Parameter"), variable.name = "stat", value.name = "value")
+  sm[, colname := paste(Parameter, stat, sep = "_")]
+  wide <- dcast(sm, RecordID ~ colname, value.var = "value")
+  wide <- merge(outc, wide, by = "RecordID", all.x = TRUE)
+  for (col in grep("_count$", names(wide), value = TRUE))
+    set(wide, which(is.na(wide[[col]])), col, 0)
+  stopifnot(nrow(wide) == length(files))
+ 
+  wide[, GCS_trend := GCS_last - GCS_first]
+  wide[, Creatinine_trend := Creatinine_last - Creatinine_first]
+ 
+  worst_cols <- c("GCS_min","HR_max","MAP_min","Temp_min","Temp_max","pH_min","Lactate_max",
+                  "Creatinine_max","BUN_max","Platelets_min","WBC_max","HCO3_min",
+                  "Bilirubin_max","Albumin_min","Glucose_max")
+  last_cols  <- c("GCS_last","MAP_last","Creatinine_last")
+  count_cols <- c("Lactate_count","TroponinT_count","MechVent_count",
+                  "TroponinI_count","Cholesterol_count","RespRate_count")
+  base <- static[, .(RecordID, Age, Gender, ICUType, Weight)]
+  base[, Gender  := factor(Gender, levels = c(0, 1), labels = c("Female", "Male"))]
+  base[, ICUType := factor(ICUType, levels = 1:4, labels = c("CCU","CSRU","MICU","SICU"))]
+  mt <- merge(wide[, c("RecordID", worst_cols, last_cols, "GCS_trend", "Creatinine_trend",
+                       count_cols, "In-hospital_death", "SAPS-I", "SOFA"), with = FALSE],
+              base, by = "RecordID")
+  setnames(mt, c("In-hospital_death","SAPS-I","SOFA"), c("death","saps1","sofa"))
+  stopifnot(nrow(mt) == length(files), !anyDuplicated(mt$RecordID))
+  mt
+}
+
+```
+
+```{r}
+#| include: false
+
+# building tables
+
+mt_a <- build_model_tab("a")
+mt_b <- build_model_tab("b")
+mt_c <- build_model_tab("c")
+ 
+# predictors in the same order as Checkpoint 2
+
+predictor_cols <- setdiff(names(mt_a), c("RecordID", "death", "saps1", "sofa"))
+stopifnot(length(predictor_cols) == 30,
+          all(predictor_cols %in% names(mt_b)),
+          all(predictor_cols %in% names(mt_c)))
+ 
+
+
+```
+
+```{r}
+#| echo: false
+
+# set a: still give 4000 stays and 554 deaths
+
+c(n = nrow(mt_a), deaths = sum(mt_a$death))
+
+```
+
+
+```{r}
+#| include: false
+
+# loading the final LASSO model from checkpoint 2
+
+lasso_final <- readRDS(file.path(out_dir, "cp2_final_model.rds"))
+
+score <- function(mt) {
+  d <- as.data.frame(mt[, ..predictor_cols])
+  d$row_id <- seq_len(nrow(d))
+  d$death  <- factor(mt$death, levels = c(1, 0))
+  data.table(RecordID = mt$RecordID,
+             death    = mt$death,
+             p        = predict(lasso_final, new_data = d, type = "prob")$.pred_1,
+             saps1    = mt$saps1,
+             sofa     = mt$sofa)
+}
+pred_b <- score(mt_b)
+pred_c <- score(mt_c)
+
+```
+
+```{r}
+#| echo: false
+#| tbl-cap: "Stays and in-hospital deaths in each set."
+
+# stays and in hospital deaths for each set
+
+
+
+knitr::kable(data.table(
+  Set    = c("set-b", "set-c"),
+  Stays  = c(nrow(pred_b), nrow(pred_c)),
+  Deaths = c(sum(pred_b$death), sum(pred_c$death)),
+  `Death rate (%)` = round(100 * c(mean(pred_b$death), mean(pred_c$death)), 1),
+  check.names = FALSE))
+
+```
+
+The tables show that set-b contained 4,000 ICU stays and 568 deaths (14.2%) and set-c contained 4,000 ICU stays and 585 deaths (14.6%), which are similar to set-a (that contained 554 deaths).
+
+## 3.2 Discrimination
+
+
+The final model, on set-b had an AUROC of 0.848 (95% CI 0.830, 0.864) and AUROC of 0.841 (95% CI 0.824, 0.857) on set-c and both are above SAPS-I and SOFA. SAPS-I: 0.671 (95% CI 0.649, 0.694) for set-b and 0.658 (95%  CI 0.634, 0.684) for set-c. SOFA: 0.654 (95% CI 0.630, 0.679) for set-b and 0.636 (95% CI 0.611, 0.660) for set-c. SAPS-I and SOFA were only scored on stays that have a score so fewer stays are used.
+
+```{r}
+#| include: false
+
+auc_fast <- function(y, x) {                       # same value as pROC::auc, faster
+  r <- rank(x); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+ 
+boot_auc <- function(y, x, B = 2000, seed = 707) {
+  set.seed(seed)
+  n <- length(y)
+  b <- replicate(B, { i <- sample.int(n, n, replace = TRUE); auc_fast(y[i], x[i]) })
+  c(auroc = auc_fast(y, x), lo = unname(quantile(b, 0.025)), hi = unname(quantile(b, 0.975)))
+}
+ 
+auc_row <- function(label, d, col) {
+  d <- d[!is.na(get(col))]
+  r <- boot_auc(d$death, d[[col]])
+  data.table(Set = label, Score = NA_character_, N = nrow(d), Deaths = sum(d$death),
+             AUROC = r[["auroc"]], Lower = r[["lo"]], Upper = r[["hi"]])
+}
+
+```
+
+```{r}
+#| echo: false
+#| tbl-cap: "AUROC with bootstrap 95% confidence intervals on set-b and set-c."
+
+auc_tab_bc <- rbindlist(list(
+  auc_row("set-b", pred_b, "p")[, Score := "LASSO (final model)"],
+  auc_row("set-b", pred_b, "saps1")[, Score := "SAPS-I"],
+  auc_row("set-b", pred_b, "sofa")[, Score := "SOFA"],
+  auc_row("set-c", pred_c, "p")[, Score := "LASSO (final model)"],
+  auc_row("set-c", pred_c, "saps1")[, Score := "SAPS-I"],
+  auc_row("set-c", pred_c, "sofa")[, Score := "SOFA"]))
+setcolorder(auc_tab_bc, c("Set", "Score"))
+knitr::kable(auc_tab_bc, digits = 3,
+             col.names = c("Set", "Score", "Stays scored", "Deaths", "AUROC", "95% CI lower", "95% CI upper"))
+
+```
+
+This table shows the AUROC with a bootstrap 95% confidence interval (2000 resamples). As stated above, the final model had an AUROC of 0.848 (95% CI 0.830, 0.864) on set-b and 0.841 (0.824 to 0.857) on set-c.
+
+
+
+```{r}
+#| echo: false
+#| tbl-cap: "Final LASSO from Checkpoint 2 cross-validated AUROC compared with set-b and set-c."
+
+oof <- fread(file.path(out_dir, "cp2_oof_predictions.csv"))
+cv_fold <- oof[tolower(model) == "lasso", .(auroc = auc_fast(death, pred)), by = fold]
+cv_mean <- mean(cv_fold$auroc); cv_sd <- sd(cv_fold$auroc)
+b_row <- auc_tab_bc[Set == "set-b" & Score == "LASSO (final model)"]
+c_row <- auc_tab_bc[Set == "set-c" & Score == "LASSO (final model)"]
+cmp <- data.table(
+  Evaluation = c("Checkpoint 2 cross-validation (set-a)", "set-b", "set-c"),
+  AUROC = c(cv_mean, b_row$AUROC, c_row$AUROC),
+  `SD (CV folds) or 95% CI` = c(sprintf("SD %.3f", cv_sd),
+                                sprintf("%.3f to %.3f", b_row$Lower, b_row$Upper),
+                                sprintf("%.3f to %.3f", c_row$Lower, c_row$Upper)),
+  `Difference from CV mean` = c(NA, b_row$AUROC - cv_mean, c_row$AUROC - cv_mean))
+knitr::kable(cmp, digits = 3)
+
+```
+The Checkpoint 2 cross-validated AUROC is compared to set-b and set-c.  The cross-validated AUROC from Checkpoint 2 (0.832, SD 0.009) wasn't optimistic. Performance remained stable when evaluated on the independent test sets, but slightly improved on set-b (0.016) and set-c (0.009). Set-b's and set-c's CI includes the CV mean, so the differences are within what chance would give.
+
+```{r}
+#| echo: false
+#| fig-cap: "Precision-recall curve of the final LASSO on set-b."
+
+pr_curve <- function(y, p) {
+  o <- order(p, decreasing = TRUE); y <- y[o]
+  data.table(recall = cumsum(y) / sum(y), precision = cumsum(y) / seq_along(y))
+}
+pr_b <- pr_curve(pred_b$death, pred_b$p)
+pr_b <- pr_b[recall > 0]
+ggplot(pr_b, aes(recall, precision)) +
+  geom_line() +
+  geom_hline(yintercept = mean(pred_b$death), linetype = "dashed") +
+  annotate("text", x = 0.8, y = mean(pred_b$death) + 0.03,
+           label = sprintf("Baseline = death rate (%.1f%%)", 100 * mean(pred_b$death))) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = "Recall (sensitivity)", y = "Precision (positive predictive value)")
+
+```
+
+This plot shows that on set-b, precision stays well above the 14.2% baseline across the entire curve. At recall about 0.25, precision is about 0.6 and at recall about 0.50, precision is about 0.50, at 0.75 close to 40, and recall about 0.90 precision is about 0.25. Catching deaths means catching/accepting more false alarms. Only about 14% of stays end in death. Precision depends on how rare deaths are not AUROC, so the precision-recall curve shows how many flagged patients actually die.
+
+## 3.3 Calibration
+
+Overall, the results show that on both sets the model was well calibrated (intercept 0.001 and 0.058, slope 1.09 and 1.04, close to 0 and 1). The curves follow the diagonal at low risk, where most patients lie, and the model slightly underestimated risk at predicted risks of about 0.15 to 0.5 (observed rates a few points higher), while the very high-risk end is imprecise because few patients are there.
+
+```{r}
+#| echo: false
+#| tbl-cap: "Calibration intercept, calibration slope, Brier score and scaled Brier score on set-b and set-c."
+
+logit <- function(p) { p <- pmin(pmax(p, 1e-6), 1 - 1e-6); log(p / (1 - p)) }
+cal_metrics <- function(y, p) {
+  lp <- logit(p)
+  data.table(
+    `Calibration intercept` = unname(coef(glm(y ~ offset(lp), family = binomial))[1]),
+    `Calibration slope`     = unname(coef(glm(y ~ lp, family = binomial))[2]),
+    `Brier score`           = mean((p - y)^2),
+    `Scaled Brier`          = 1 - mean((p - y)^2) / (mean(y) * (1 - mean(y))))
+}
+cal_tab <- rbind(cbind(Set = "set-b", cal_metrics(pred_b$death, pred_b$p)),
+                 cbind(Set = "set-c", cal_metrics(pred_c$death, pred_c$p)))
+knitr::kable(cal_tab, digits = 3)
+
+```
+
+The calibration intercept was 0.001 on set-b and 0.058 on set-c, both close to 0. Thee intercept is slightly positive in set-c suggesting the model underestimates risk there. The calibration slope was 1.086 for set-b and 1.036 for set-c, close to 1 but above 1. This suggests that predictions weren't overfitted but slightly conservative. For both sets the Brier scores were 0.094 and 0.096. The scaled Brier scored were 0.232 and 0.229, indicating that the model does about 23% better than giving every patient the average risk. 
+
+One patients in set-b had a predicted risk of almost 1. Predicted risks were kept between 0.000001 and 0.999999 when taking the logit for the intercept and slope.
+
+```{r}
+#| echo: false
+#| fig-cap: "Calibration Curves on set-b and set-c."
+#| fig-height: 4
+cal_plot <- function(d, title) {
+  lim <- as.numeric(quantile(d$p, 0.99))
+  ggplot(d, aes(p, death)) +
+    geom_abline(linetype = "dashed") +
+    geom_smooth(method = "loess", formula = y ~ x, span = 0.9, colour = "black", fill = "grey70") +
+    geom_rug(sides = "b", alpha = 0.15) +
+    coord_cartesian(xlim = c(0, lim), ylim = c(0, lim)) +
+    labs(title = title, x = "Predicted risk of death", y = "Observed death rate")
+}
+cal_plot(pred_b, "set-b")
+cal_plot(pred_c, "set-c")
+
+```
+
+In this figure the dashed line is perfect calibration and the rug shows the distribution of predicted risks across patients. The calibration curves follow the diagonal below a predicted risk of about 0.15, where most patients are. Between predicted risks of about 0.15 and 0.50 the curves lie slightly above the diagonal. Observed deaths are a few percentage points higher than predicted, about 0.44 observed at 0.40 predicted. So in the middle range, observed mortality was modestly higher than predicted. Above about 0.6 the curve meets or falls below the diagonal, mainly in set-b, but the band is wide and few patients are there. Together with the intercept (about 0) and slope (about 1), this means the model is well calibrated on average, with some underestimation of risk in the middle range.
+
+The curve dips just below 0 at the far left because of the LOESS smoother, since a death rate cannot be negative. The plots stop at the 99th percentile of predicted risk, so the highest 1% of predicted risks is not shown.
+
+
+## 3.4 Clinical usefulness
+
+
+I propose flagging patients with a predicted risk of 0.30 or higher for a goals-of-care conversation. The threshold was chosen on set-b and set-c was used as a check.
+
+```{r}
+#| echo: false
+
+# threshold table 
+
+# 0.30 Sensitivity (0.496), PPV (0.492) almost equal
+
+# 0.30 catches about half the deaths and about half of those flagged die
+
+thr_tab <- rbindlist(lapply(seq(0.10, 0.60, by = 0.05), function(t) {
+  flag <- pred_b$p >= t
+  tp <- sum(flag & pred_b$death == 1)
+  data.table(Threshold = t,
+             `Flagged per 100` = 100 * mean(flag),
+             Sensitivity = tp / sum(pred_b$death == 1),
+             PPV = tp / sum(flag))
+}))
+thr_tab[, `min(Sens, PPV)` := pmin(Sensitivity, PPV)]
+knitr::kable(thr_tab, digits = 3)
+
+```
+This is a threshold table, at 0.30 Sensitivity (0.496), PPV (0.492) almost equal. It catches about half the deaths and about half of those flagged die.  
+
+```{r}
+#| echo: false
+
+
+thr <- 0.30   # chosen threshold from table above
+ 
+use_rule <- function(d, label) {
+  flag <- d$p >= thr
+  tp <- sum(flag & d$death == 1)
+  data.table(Set = label, Threshold = thr,
+             `Flagged per 100` = 100 * mean(flag),
+             Sensitivity = tp / sum(d$death == 1),
+             PPV = tp / sum(flag),
+             `min(Sens, PPV)` = pmin(tp / sum(d$death == 1), tp / sum(flag)))
+}
+knitr::kable(rbind(use_rule(pred_b, "set-b"), use_rule(pred_c, "set-c")), digits = 3)
+
+```
+
+At the threshold of 0.30 the model identified approximately 14% of patients as high risk and correctly detected about half of all deaths. In set-b, 14.3% patients were classified as high risk,  a sensitivity of 0.496, a positive predictive value (PPV) of 0.492, and a Challenge 2012 Event 1 score (defined as the minimum of sensitivity and PPV) of 0.49. In set-c (threshold isn't selected) 13.8% of patients classified as high risk, with a sensitivity of 0.474, a PPV of 0.501, and an Event 1 score of 0.47.
+
+Among those classified as high risk, about half died in hospital.
+
+```{r}
+#| echo: false
+#| fig-cap: "Decision curve analysis: net benefit of the final LASSO and of SOFA, compared with treating everyone and treating no one, across risk thresholds."
+
+# SOFA is a score.. To compare it fairly it is converted to a risk with a
+
+# logistic regression fitted on set-a only, then applied to the set being evaluated.
+
+sofa_fit <- glm(death ~ sofa, data = mt_a[!is.na(sofa)], family = binomial)
+ 
+net_benefit <- function(y, p, t) {
+  flag <- p >= t
+  mean(flag & y == 1) - mean(flag & y == 0) * t / (1 - t)
+}
+dca_one <- function(d, label) {
+  d <- d[!is.na(sofa)]                      # same stays for every curve
+  d[, p_sofa := predict(sofa_fit, newdata = d, type = "response")]
+  ts <- seq(0.05, 0.50, by = 0.01)
+  rbindlist(lapply(ts, function(t) data.table(
+    Set = label, threshold = t,
+    `Final LASSO` = net_benefit(d$death, d$p, t),
+    `SOFA` = net_benefit(d$death, d$p_sofa, t),
+    `Treat all` = mean(d$death) - (1 - mean(d$death)) * t / (1 - t),
+    `Treat none` = 0)))
+}
+dca <- rbind(dca_one(copy(pred_b), "set-b"), dca_one(copy(pred_c), "set-c"))
+dca_long <- melt(dca, id.vars = c("Set", "threshold"), variable.name = "Strategy", value.name = "net_benefit")
+ 
+ggplot(dca_long, aes(threshold, net_benefit, linetype = Strategy, colour = Strategy)) +
+  geom_line() +
+  geom_vline(xintercept = thr, linetype = "dotted") +
+  facet_wrap(~ Set) +
+  coord_cartesian(ylim = c(-0.02, max(dca$`Final LASSO`) * 1.1)) +
+  labs(x = "Risk threshold", y = "Net benefit")
+
+
+```
+The decision curve analysis showed that across both sets the model provided greater net benefit than SOFA, treating everyone and treating no one across thresholds from 0.05 to 0.50. At threshold 0.30 the model achieved a net benefit of approximately 0.04 (compared to a lower SOFA). The net benefit of the treat-all strategy fell below that of the treat-none strategy. SOFA was converted to a probability of death using a logistic regression model fitted on set-a because it isn't a predicted risk. Decision curve analysis were restricted to stays with a SOFA score.
+
+
+## 3.5 Subgroups
+
+The clearest difference was lowest discrimination in the MICU (AUROC 0.792, 286 deaths) and highest in CSRU (0.892). The other differences, such as the drop in AUROC with age and the over-prediction in the CSRU (34 deaths) and CCU, are small. Ten subgroups were compared without adjustment.
+
+
+```{r}
+#| echo: false
+#| tbl-cap: "Final LASSO on set-b by age group, sex and ICU type: stays, deaths, observed and mean predicted risk"
+
+sub_b <- merge(pred_b[, .(RecordID, death, p)], mt_b[, .(RecordID, Age, Gender, ICUType)], by = "RecordID")
+sub_b[, `Age group` := cut(Age, c(0, 50, 65, 80, Inf), right = FALSE,
+                           labels = c("<50", "50-64", "65-79", "80+"))]
+ 
+sub_stats <- function(d, group_name, level) {
+  lp <- log(pmin(pmax(d$p, 1e-6), 1 - 1e-6) / (1 - pmin(pmax(d$p, 1e-6), 1 - 1e-6)))
+  a <- boot_auc(d$death, d$p, B = 1000)
+  data.table(Subgroup = group_name, Level = as.character(level),
+             Stays = nrow(d), Deaths = sum(d$death),
+             `Observed %` = 100 * mean(d$death), `Mean predicted %` = 100 * mean(d$p),
+             AUROC = a[["auroc"]], `CI lower` = a[["lo"]], `CI upper` = a[["hi"]],
+             `Cal. intercept` = unname(coef(glm(d$death ~ offset(lp), family = binomial))[1]))
+}
+
+sub_tab <- rbindlist(c(
+  lapply(levels(sub_b$`Age group`), function(l) sub_stats(sub_b[`Age group` == l], "Age group", l)),
+  lapply(levels(sub_b$Gender),      function(l) sub_stats(sub_b[Gender == l],      "Sex", l)),
+  lapply(levels(sub_b$ICUType),     function(l) sub_stats(sub_b[ICUType == l],      "ICU type", l))))
+knitr::kable(sub_tab, digits = 3)
+
+```
+
+Subgroup performance results for set-b are in this table, stratified by age group, sex, and ICU type. Five ICU stays had missing sex information and were excluded from the sex specific analyses. Discrimination decreased with age with an AUROC of 0.876 among patients younger than 50 years to 0.817 among those aged 80 years or older but the CIs overlapped. The AUROCs of 0.841 in women and 0.853 in men show that performance is similar between both. With ICU types discrimination was highest in CSRU (AUROC 0.892 and 34 deaths) and lowest in MICU (AUROC 0.792 and 286 deaths).
+
+The calibration intercept was close to 0 in most groups and lowest in CSRU and CCU.
+
+Subgroup sizes are smaller and multiple comparisons were performed only large differences with non-overlapping confidence intervals were considered likely to be meaningful.
+
+## 3.6 Interpretation
+
+The final model is a LASSO regression, the coefficients show what predictors are strongly associated with death. The signs of the coefficients are reversed (positive values correspond to higher odds of death). 
+
+The estimated coefficients represent associations with death after adjusting for other predictors rather than causation. The predictors shouldn't be read causally, the estimated coefficients shouldn't be interpreted as causal. Many predictors are correlated the coefficient may reflect information shared with other variables rather than its effect alone. Some predictors can reflect care not condition. For example, a higher count of recorded respiratory rate measurements was associated with lower mortality risk in the final model. This doesn't imply that recording respiratory rate often reduces the risk of death. This may reflect something else like patient management. Other measurements recorded may depend on clinical decision. Another example is the minimum GCS(0.303) has a positive coefficient while the last GCS has a strong negative one(-0.890). Predictive models identify patients at higher risk rather than estimate causal effects. The models shouldn't be used for causal inference. 
+
+The final model is a LASSO regression, so the SHAP and partial dependence requirement doesn't apply. The largest coefficients are the last GCS (-0.890, odds ratio 0.41), age (0.505, odds ratio 1.66), CSRU admission (-0.331), the minimum GCS (0.303), maximum BUN (0.277), maximum bilirubin (0.222) and maximum heart rate (0.176).
+
+```{r}
+#| echo: false
+#| tbl-cap: "Final LASSO: the ten predictors with the largest coefficients."
+
+# (log odds of death and odds ratio per 1 SD of the predictor)
+
+# Same extraction as Checkpoint 2.  sign is flipped to log odds of death.
+coef_all <- as.data.table(tidy(lasso_final))[term != "(Intercept)"]
+coef_all[, estimate := -estimate]
+coef_all[, `Odds ratio per 1 SD` := exp(estimate)]
+setorder(coef_all, -estimate)
+coef_all[, abs_est := abs(estimate)]
+ 
+c(columns_in_model = nrow(coef_all), nonzero = sum(coef_all$estimate != 0))
+ 
+top10 <- coef_all[order(-abs_est)][1:10, .(Predictor = term,
+                                          `Log odds` = estimate,
+                                          `Odds ratio per 1 SD` = `Odds ratio per 1 SD`)]
+knitr::kable(top10, digits = 3)
+
+```
+
+```{r}
+#| echo: false
+#| fig-cap: "Final LASSO coefficients on the standardized scale (log odds of death per 1 SD), non-zero predictors only."
+#| fig-height: 8
+ggplot(coef_all[estimate != 0], aes(x = estimate, y = reorder(term, estimate))) +
+  geom_col() +
+  geom_vline(xintercept = 0) +
+  labs(x = "LASSO coefficient: log odds of death per 1 SD of the predictor", y = NULL)
+
+```
+
+## 3.7 Most Confident Mistakes
+
+Of the ten most confident mistakes, three of the five false alarms were driven by implausible maximum WBC values (12,500, 528 and 358, where normal is about 4 to 11), which the Checkpoint 1 cleaning did not catch, so these are data problems. The remaining high-risk survivors were very ill patients with plausible values, and the low-risk deaths were mostly young or otherwise low-risk patients with nothing in the 48-hour data to signal death. Two errors were also pushed by the odd sign of the minimum GCS coefficient. The most extreme was stay 152633, with a predicted risk of 1 (WBS 12,500).
+
+Maximum WBC values above 100 (probably unit errors) occurred in 6 stays each in set-b and set-c and in 2 stays in set-a. Because the model is linear, one such value can dominate a prediction, but removing these stays changed the AUROC by less than 0.001 (set-b 0.848 to 0.849, set-c unchanged at 0.841). The model would need input checks before real use
+
+
+```{r}
+#| include: false
+
+# each predictors contribution to a patient's log odds = (LASSO coefficient) x (standardized value of the predictor for that patient)
+
+rec_fit <- extract_recipe(lasso_final)
+d_b <- as.data.frame(mt_b[, ..predictor_cols])
+d_b$row_id <- seq_len(nrow(d_b))
+d_b$death  <- factor(mt_b$death, levels = c(1, 0))
+baked <- bake(rec_fit, new_data = d_b, all_predictors())
+ 
+beta <- coef_all[term %in% names(baked)]          # coef_all comes from the 3.6 chunk (sign already flipped)
+X <- as.matrix(baked[, beta$term])
+contrib <- sweep(X, 2, beta$estimate, `*`)
+intercept <- -as.data.table(tidy(lasso_final))[term == "(Intercept)", estimate]
+ 
+# check: contributions + intercept must reproduce the predicted risks from part 1
+stopifnot(max(abs(plogis(intercept + rowSums(contrib)) - pred_b$p)) < 1e-6)
+
+```
+
+```{r}
+#| include: false
+
+raw_label <- function(term, i) {
+  if (startsWith(term, "na_ind_")) {
+    v <- sub("na_ind_", "", term)
+    return(paste0(v, if (is.na(mt_b[[v]][i])) " not measured" else " measured"))
+  }
+  if (startsWith(term, "ICUType_") || startsWith(term, "Gender_")) return(term)
+  v <- mt_b[[term]][i]
+  if (is.na(v)) paste0(term, " missing (set-a median used)") else paste0(term, " = ", signif(v, 3))
+}
+ 
+describe_case <- function(i, direction) {          # direction = +1 pushes risk up, -1 pushes it down
+  ord <- order(direction * contrib[i, ], decreasing = TRUE)[1:3]
+  paste(sprintf("%s (%+.2f)", sapply(beta$term[ord], raw_label, i = i), contrib[i, ord]),
+        collapse = "; ")
+}
+
+case_table <- function(rows, direction, label) {
+  data.table(
+    Group = label,
+    RecordID = mt_b$RecordID[rows],
+    `Predicted risk` = pred_b$p[rows],
+    `Largest drivers (log-odds contribution)` = sapply(rows, describe_case, direction = direction),
+    `Predictors missing` = rowSums(is.na(mt_b[rows, ..predictor_cols])),
+    `Largest |standardized value|` = apply(abs(X[rows, , drop = FALSE]), 1, max))
+}
+ 
+survivors <- which(pred_b$death == 0)
+deaths    <- which(pred_b$death == 1)
+high_survived <- survivors[order(-pred_b$p[survivors])][1:5]
+low_died      <- deaths[order(pred_b$p[deaths])][1:5]
+ 
+mistakes <- rbind(case_table(high_survived, +1, "Survived, highest predicted risk"),
+                  case_table(low_died,      -1, "Died, lowest predicted risk"))
+
+```
+
+```{r}
+#| echo: false
+#| tbl-cap: "Most confident mistakes on set-b."
+
+# 5 survivors with the highest predicted risk and 5 patients who died with the lowest predicted risk
+
+knitr::kable(mistakes, digits = 2)
+
+```
+
+```{r}
+#| echo: false
+
+# full values for these ten patients,  the data look plausible?
+detail_ids <- mistakes$RecordID
+mt_b[RecordID %in% detail_ids, c("RecordID", "Age", "ICUType", "GCS_last", "GCS_min", "BUN_max",
+                                  "Bilirubin_max", "HR_max", "Temp_min", "pH_min", "Lactate_max", "Weight")]
+```
+
+Here the five survivors with the highest predicted risk and the five patients who died with the lowest predicted risk on set-b are seen. Their raw values are given. 
+Three of the five of the false alarms are driven by impossible WBC values. 
+
+```{r}
+
+#| tbl-cap: "Judgment for each of the ten most confident mistakes."
+
+knitr::kable(data.table(
+  Stay = c(152633, 148973, 147904, 149892, 142993, 152270, 147723, 143626, 143448, 145984),
+  Outcome = c(rep("Survived", 5), rep("Died", 5)),
+  Judgment = c("Data problem",
+               "Information not in the data",
+               "Data problem",
+               "Data problem and model",
+               "Information not in the data",
+               "Data problem and model",
+               "Information not in the data",
+               "Information not in the data",
+               "Model",
+               "Information not in the data"),
+  Reason = c("WBC 12,500",
+             "Age 87, bilirubin 19.3, BUN 82 and lactate 5.7 plausible, the patient very ill",
+             "WBC 358 ",
+             "WBC 528, and a minimum GCS of 15 pushes risk up",
+             "Bilirubin 23, BUN 122, heart rate 158 and last GCS 7 plausible",
+             "recorded weight of 295 kg and age 28",
+             "Age 21, last GCS 14 and BUN 7; 4 predictors missing",
+             "Age 25 and weight 186 ; 3 predictors missing",
+             " low-risk CSRU patient",
+             "last GCS 15 and age 53, none abnormal in the 48-hour data")))
+
+```
+
+This table shows my judgment of if i think each error comes from the model, the data, or information the data do not contain.
+
+```{r}
+#| include: false
+
+# widespread problem of WBC 
+
+c(set_a = mt_a[WBC_max > 100, .N], set_b = mt_b[WBC_max > 100, .N], set_c = mt_c[WBC_max > 100, .N])
+
+```
+```{r}
+#| echo: false
+
+# sensitivity check 
+
+excl_b <- !is.na(mt_b$WBC_max) & mt_b$WBC_max > 100
+excl_c <- !is.na(mt_c$WBC_max) & mt_c$WBC_max > 100
+data.table(
+  Set = c("set-b", "set-c"),
+  `AUROC, all stays` = c(auc_fast(pred_b$death, pred_b$p), auc_fast(pred_c$death, pred_c$p)),
+  `AUROC, WBC > 100 stays removed` = c(auc_fast(pred_b$death[!excl_b], pred_b$p[!excl_b]),
+                                       auc_fast(pred_c$death[!excl_c], pred_c$p[!excl_c])),
+  `Stays removed` = c(sum(excl_b), sum(excl_c)))
+
+```
+
+
+A maximum WBC above 100 occurred in 6 stays in set-b and set-c and 2 in set-a. Removing them changes the AUROC by less than 0.001.
+
+## 3.8 Conclusion
+
+***Clinical usefulness:***  I would reccomend this model as decision support to decide which patients to talk to about goals of care. The model discriminates well (AUROC 0.85 set-b and 0.84 set-c) and is well calibrated overall. The model also has a greater net benefit than SOFA or flagging everyone at thresholds from 0.05-0.50. At the threshold of 0.30 the rule flags about 14 of every 100 patients but only half of those die. and about half of the deaths missed. This model also only scores a patient after 48 hours, it shouldn't be used before validation at another hospital.  
+
+***Limitations:*** single source of data, the 48-hour window, missing information. All of the sets (a, b,c) come from the same source. Set-b and set-c test new patients, not a new hospital. Also, the model uses only the first 48 hours, so later events don't matter to it. Some labs were measured for few patients, and some predictors reflect how patients are monitored. A few input values were implausible (maximum WBC above 100 in 6 stays in each of set-b and set-c). Because the model is linear, a single extreme value can have a disproportionate influence on an individual prediction. Dropping them changed the AUROC by under 0.001. There aren't any interactions in the model and it underestimated risk between predicted risks of about 0.15 and 0.5. Subgroups with few deaths, like CSRU (34), give estimates that aren't precise and discrimination was lower in the MICU (0.79).
+
+***Leakage risk:*** The main potential sources of data leakage were: using variables that contain information about the outcome, allowing preprocessing steps to use information from the test set, and selecting model settings based on test set performance. Length_of_stay and Survival were never predictors and SAPS-I and SOFA were used only as benchmarks. Imputation, scaling and dummy coding were fitted inside each training fold, and tuning used nested cross-validation. The final model and its recipe were fixed on set-a and applied unchanged to set-b and set-c (ever used to train etc.). The 0.30 threshold was chosen on set-b and set-c was the check. The SOFA to risk conversion for the decision curve was fitted on set-a only.
+
+***Reading causally:*** No predictors should be read causally. Examples are stated above. (minimum GCS has a positive coefficient, the last GCS has a strong negative one, and recording a respiratory rate or a pH goes with lower odds of death but these only reflect how they were monitored)
